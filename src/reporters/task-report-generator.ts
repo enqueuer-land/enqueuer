@@ -39,19 +39,19 @@ export class TaskReportGenerator {
     return this.report;
   }
 
-  public finish(): void {
-    this.addTimesReport();
+  public finish(deadlineReached = false): void {
+    this.addTimesReport(deadlineReached);
   }
 
   public addTest(hookName: string, hook: HookModel) {
     this.report.hooks![hookName] = new HookReporter(this.report.hooks![hookName]).addValues(hook);
   }
 
-  private addTimesReport(): void {
+  private addTimesReport(deadlineReached: boolean): void {
     this.report.time = this.generateTimesReport();
     if (this.timeout) {
       this.report.time.timeout = this.timeout;
-      if (this.report.time.totalTime > this.report.time.timeout) {
+      if (deadlineReached || this.report.time.totalTime > this.report.time.timeout) {
         this.addTest(DefaultHookEvents.ON_FINISH, {
           valid: false,
           tests: [
@@ -59,7 +59,9 @@ export class TaskReportGenerator {
               valid: false,
               implicit: true,
               name: 'No time out',
-              description: `Task has timed out: ${this.report.time.totalTime} > ${this.timeout}`
+              description: deadlineReached
+                ? `Task reached its deadline of ${this.timeout}ms`
+                : `Task has timed out: ${this.report.time.totalTime} > ${this.timeout}`
             }
           ]
         });

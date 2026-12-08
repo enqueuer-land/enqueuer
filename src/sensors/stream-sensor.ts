@@ -15,6 +15,7 @@ export class StreamSensor extends Sensor {
   private server: any;
   private stream: any;
   private sslServerGotConnection?: Promise<void>;
+  private cancelReceive?: () => void;
 
   constructor(sensorAttributes: SensorModel) {
     super(sensorAttributes);
@@ -57,6 +58,7 @@ export class StreamSensor extends Sensor {
   }
 
   public override async unmount(): Promise<void> {
+    this.cancelReceive?.();
     this.persistStream();
     if ('uds' === (this.type || '').toLowerCase() && fs.existsSync(this.path)) {
       fs.unlinkSync(this.path);
@@ -162,56 +164,54 @@ export class StreamSensor extends Sensor {
 
   private waitForData(): Promise<void> {
     return new Promise((resolve, reject) => {
-      let message: any = {
-        payload: undefined,
-        stream: this.stream.address ? this.stream.address() : undefined,
+      const stream = this.stream;
+      const message = {
+        payload: undefined as string | undefined,
+        stream: stream.address ? stream.address() : undefined,
         path: this.path
       };
+      const streamTimeout = this.streamTimeout;
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        timer.clear();
+        stream.removeListener('end', onEnd);
+        stream.removeListener('data', onData);
+        if (this.cancelReceive === cancel) {
+          this.cancelReceive = undefined;
+        }
+        if (error || message.payload === undefined) {
+          reject(error ?? new Error('Stream finished without data'));
+          return;
+        }
+        try {
+          this.executeHookEvent('onMessageReceived', message);
+          resolve();
+        } catch (hookError) {
+          reject(hookError);
+        }
+      };
+      const onEnd = () => finish();
+      const onData = (chunk: Buffer | string) => {
+        Logger.debug(`'${this.type}' readableStream got data '${chunk}'`);
+        message.payload = (message.payload ?? '') + chunk;
+        if (!streamTimeout) {
+          finish();
+        }
+      };
+      const cancel = () => finish(new Error('Stream receive was cancelled'));
+      const timer = new Timeout(onEnd);
+      this.cancelReceive = cancel;
       Logger.trace(`${this.type} readableStream is waiting on data`);
-      if (this.streamTimeout) {
-        new Timeout(() => {
-          Logger.trace(`Readable 'stream timeout' emitted`);
-          this.onEnd(message, resolve, reject);
-        }).start(this.streamTimeout);
-      } else {
-        this.stream.once('end', () => {
-          Logger.trace(`'End' timeout emitted`);
-          this.onEnd(message, resolve, reject);
-        });
+      if (streamTimeout) {
+        timer.start(streamTimeout);
       }
-      this.stream.on('data', (msg: any) => {
-        this.onData(msg, message, resolve);
-      });
+      stream.once('end', onEnd);
+      stream.on('data', onData);
     });
-  }
-
-  // ssl 8 - 8
-
-  private onEnd(message: any, resolve: any, reject: any) {
-    if (message.payload !== undefined) {
-      this['finished'] = true;
-      if (!this.finished) {
-        this.executeHookEvent('onMessageReceived', message);
-      }
-      resolve();
-    } else {
-      reject();
-    }
-  }
-
-  private onData(msg: any, message: any, resolve: any) {
-    if (!this.finished) {
-      Logger.debug(`'${this.type}' readableStream got data '${msg}'`);
-      if (message.payload === undefined) {
-        message.payload = '';
-      }
-      message.payload += msg;
-      if (!this.streamTimeout) {
-        this['finished'] = true;
-        this.executeHookEvent('onMessageReceived', message);
-        resolve();
-      }
-    }
   }
 
   private persistStream() {

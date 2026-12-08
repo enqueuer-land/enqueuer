@@ -1,6 +1,5 @@
 import { Logger } from './loggers/logger';
 import { MultiTestsOutput } from './outputs/multi-tests-output';
-import * as input from './models/inputs/task-model';
 import * as output from './models/outputs/task-model';
 import { DateController } from './timers/date-controller';
 import { TaskFilePatternParser } from './task-runners/task-file-pattern-parser';
@@ -17,8 +16,6 @@ import { Notifications } from './notifications/notifications';
 export class EnqueuerRunner {
   private static reportName: string = 'enqueuer';
 
-  private enqueuerTask?: input.TaskModel;
-
   constructor() {
     NotificationEmitter.on(
       Notifications.REQUISITION_FINISHED,
@@ -33,14 +30,14 @@ export class EnqueuerRunner {
     Logger.setLoggerLevel(LogLevel.buildFromString(configuration.getLogLevel()));
     const taskFileParser = new TaskFilePatternParser(configuration.getFiles());
     const tasks = taskFileParser.parse();
-    this.enqueuerTask = new TaskAdopter({
+    const rootTask = new TaskAdopter({
       tasks,
       name: EnqueuerRunner.reportName,
       timeout: -1,
       parallel: configuration.isParallel()
     }).getTask();
     const parsingErrors = taskFileParser.getFilesErrors();
-    const finalReports = await new TaskRunner(this.enqueuerTask).run();
+    const finalReports = await new TaskRunner(rootTask).run();
     await this.publishReports(configuration.getOutputs(), finalReports, parsingErrors);
     return finalReports;
   }
@@ -53,15 +50,22 @@ export class EnqueuerRunner {
     Logger.info('Publishing reports');
     const valid = parsingErrors.length === 0;
     const outputs = new MultiTestsOutput(configurationOutputs);
-    //TODO fix this useless await
-    await finalReports.map(async report => {
+    const errors: unknown[] = [];
+    for (const report of finalReports) {
       report.hooks!.onParsed = {
         valid: valid,
         tests: parsingErrors
       };
       report.valid = report.valid && valid;
-      await outputs.publishReport(report);
-    });
+      try {
+        await outputs.publishReport(report);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) {
+      throw Object.assign(new Error('Failed to publish test reports'), { causes: errors });
+    }
     return finalReports;
   }
 

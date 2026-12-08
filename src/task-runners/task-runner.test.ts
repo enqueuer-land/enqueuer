@@ -1,6 +1,7 @@
 import { TaskRunner } from './task-runner';
 import { TaskModel } from '../models/inputs/task-model';
 import { Store } from '../configurations/store';
+import { MultiActuatorsReporter } from '../reporters/actuator/multi-actuators-reporter';
 
 describe('TaskRunner', () => {
   it('Should return task reporter skipped', async () => {
@@ -77,5 +78,43 @@ describe('TaskRunner', () => {
 
     expect(reports.length).toBe(1);
     expect(report.name).toBe(keyName);
+  });
+
+  it('reports a deadline at the exact timeout and never dispatches delayed work', async () => {
+    jest.useFakeTimers();
+    const act = jest.spyOn(MultiActuatorsReporter.prototype, 'act').mockResolvedValue(undefined);
+    try {
+      const task: TaskModel = {
+        id: 'delayed-task',
+        name: 'delayed task',
+        level: 0,
+        iterations: 1,
+        timeout: 10,
+        delay: 50,
+        tasks: [],
+        actuators: [],
+        sensors: []
+      };
+
+      const completed = jest.fn();
+      const run = new TaskRunner(task).run().then(reports => {
+        completed();
+        return reports;
+      });
+      await jest.advanceTimersByTimeAsync(10);
+      expect(completed).toHaveBeenCalledTimes(1);
+      const [report] = await run;
+
+      expect(report.time.totalTime).toBe(10);
+      expect(report.valid).toBe(false);
+      expect(report.hooks?.onFinish.tests).toContainEqual(
+        expect.objectContaining({ valid: false, description: expect.stringMatching(/deadline of 10ms/) })
+      );
+      await jest.advanceTimersByTimeAsync(50);
+      expect(act).not.toHaveBeenCalled();
+    } finally {
+      act.mockRestore();
+      jest.useRealTimers();
+    }
   });
 });

@@ -21,17 +21,22 @@ export class MultiTestsOutput {
   }
 
   public async publishReport(report: TaskModel) {
-    await Promise.all(
-      this.outputs.map(actuator => {
+    const results = await Promise.all(
+      this.outputs.map(async actuator => {
         try {
           const formatter = actuator.formatter as ReportFormatter;
           Logger.trace(`Formatting as ${actuator.format}`);
           actuator.payload = formatter.format(report);
-          return actuator.act();
-        } catch (err) {
-          Logger.warning(`Error publishing report: ${JSON.stringify(report)}: ${err}`);
+          await actuator.act();
+          return [];
+        } catch (error) {
+          return [error];
         }
       })
     );
+    const errors = results.reduce((all, failed) => all.concat(failed), []);
+    if (errors.length > 0) {
+      throw Object.assign(new Error(`Failed to publish report '${report.name}'`), { causes: errors });
+    }
   }
 }

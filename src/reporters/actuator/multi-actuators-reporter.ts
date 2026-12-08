@@ -12,14 +12,14 @@ export class MultiActuatorsReporter {
     this.actuators = actuators.map(actuator => new ActuatorReporter(new ComponentImporter().importActuator(actuator)));
   }
 
-  public async act(): Promise<void> {
+  public async act(signal?: AbortSignal): Promise<void> {
     if (this.actuators.length > 0) {
       Logger.debug(`Actuators are acting`);
 
       await Promise.all(
         this.actuators.map(async actuator => {
           try {
-            await actuator.act();
+            await actuator.act(signal);
           } catch (err) {
             Logger.error(`Actuators errored: ` + err);
           }

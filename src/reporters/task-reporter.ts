@@ -13,13 +13,14 @@ import { Notifications } from '../notifications/notifications';
 
 export class TaskReporter {
   public static readonly DEFAULT_TIMEOUT = 5 * 1000;
-  private readonly timeout?: number;
+  public readonly timeout?: number;
   private readonly taskAttributes: TaskModel;
   private readonly startTime: Date;
   private reportGenerator: TaskReportGenerator;
   private multiSensorsReporter: MultiSensorsReporter;
   private multiActuatorsReporter: MultiActuatorsReporter;
-  private hasFinished: boolean = false;
+  private finalization?: Promise<void>;
+  private stopReason?: 'timeout' | 'interrupted';
 
   constructor(taskAttributes: input.TaskModel) {
     this.taskAttributes = taskAttributes;
@@ -35,77 +36,72 @@ export class TaskReporter {
     this.multiActuatorsReporter = new MultiActuatorsReporter(this.taskAttributes.actuators);
   }
 
-  public async delay(): Promise<void> {
+  public async delay(signal: AbortSignal): Promise<void> {
     const delay = this.taskAttributes.delay || 0;
-    if (delay > 0) {
+    if (delay > 0 && !signal.aborted) {
       Logger.info(`Delaying task '${this.taskAttributes.name}' for ${delay}ms`);
-      return await this.sleep(delay);
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        signal.addEventListener('abort', done, { once: true });
+      });
     }
   }
 
-  public async startTimeout(): Promise<output.TaskModel> {
-    return new Promise(async resolve => {
-      const timeout = this.timeout;
-      if (timeout) {
-        Logger.debug('Starting task time out');
-        await this.sleep(timeout);
-        if (!this.hasFinished) {
-          Logger.info(`Task '${this.taskAttributes.name}' has timed out (${timeout}ms)`);
-          await this.onTaskFinish();
-          resolve(this.reportGenerator.getReport());
-        }
+  public async execute(signal: AbortSignal): Promise<output.TaskModel> {
+    try {
+      if (!signal.aborted) {
+        this.multiSensorsReporter.start();
+        await this.multiSensorsReporter.mount();
       }
+      if (!signal.aborted) {
+        await Promise.all([this.multiSensorsReporter.receiveMessage(), this.multiActuatorsReporter.act(signal)]);
+      }
+    } catch (err) {
+      if (!signal.aborted) {
+        this.addFailure('Task error', String(err));
+      }
+    }
+    return this.finish();
+  }
+
+  public async finish(reason?: 'timeout' | 'interrupted'): Promise<output.TaskModel> {
+    if (reason && !this.stopReason) {
+      this.stopReason = reason;
+      if (reason === 'timeout') {
+        Logger.info(`Task '${this.taskAttributes.name}' has timed out (${this.timeout}ms)`);
+      } else {
+        this.addFailure('Task interrupted', 'Task interrupted');
+      }
+    }
+    this.finalization ??= this.onTaskFinish();
+    await this.finalization;
+    return this.reportGenerator.getReport();
+  }
+
+  private addFailure(name: string, description: string): void {
+    this.reportGenerator.addTest(DefaultHookEvents.ON_FINISH, {
+      valid: false,
+      tests: [{ valid: false, name, description }]
     });
   }
 
-  public async execute(): Promise<output.TaskModel> {
-    try {
-      this.multiSensorsReporter.start();
-      await this.multiSensorsReporter.mount();
-      await Promise.all([this.multiSensorsReporter.receiveMessage(), this.multiActuatorsReporter.act()]);
-    } catch (err) {
-      Logger.error(`Task error: ${err}`);
-      this.reportGenerator.addTest(DefaultHookEvents.ON_FINISH, {
-        valid: false,
-        tests: [{ name: 'Task error', description: '' + err, valid: false }]
-      });
-    }
-    if (!this.hasFinished) {
-      await this.onTaskFinish();
-    }
-    return this.reportGenerator.getReport();
-  }
-
-  public async interrupt(): Promise<output.TaskModel> {
-    if (!this.hasFinished) {
-      await this.onTaskFinish();
-      this.reportGenerator.addTest(DefaultHookEvents.ON_FINISH, {
-        valid: false,
-        tests: [
-          {
-            valid: false,
-            name: 'Task interrupted',
-            description: `Task interrupted`
-          }
-        ]
-      });
-    }
-    return this.reportGenerator.getReport();
-  }
-
-  private async sleep(delay: number): Promise<void> {
-    return await new Promise(timeoutResolve => setTimeout(() => timeoutResolve(), delay));
-  }
-
   private async onTaskFinish(): Promise<void> {
-    this.hasFinished = true;
-    await this.multiSensorsReporter.unmount();
+    try {
+      await this.multiSensorsReporter.unmount();
+    } catch (error) {
+      this.addFailure('Sensor cleanup failed', String(error));
+    }
     await this.executeOnFinishFunction();
     Logger.info(`Start gathering reports`);
 
     this.reportGenerator.setActuatorsReport(this.multiActuatorsReporter.getReport());
     this.reportGenerator.setSensorsReport(this.multiSensorsReporter.getReport());
-    this.reportGenerator.finish();
+    this.reportGenerator.finish(this.stopReason === 'timeout');
   }
 
   private executeOnInitFunction(): TestModel[] {

@@ -3,6 +3,7 @@ import { SummaryTestOutput } from './summary-test-output';
 import { ProtocolManager } from '../plugins/protocol-manager';
 import { ReportFormatterManager } from '../plugins/report-formatter-manager';
 import { DynamicModulesManager } from '../plugins/dynamic-modules-manager';
+import { TaskModel } from '../models/outputs/task-model';
 
 jest.mock('../plugins/dynamic-modules-manager');
 // @ts-ignore
@@ -85,5 +86,40 @@ describe('MultiTestsOutput', () => {
     await new MultiTestsOutput([output]).publishReport(report);
 
     expect(actMock).toHaveBeenCalledWith();
+  });
+
+  it('waits for the other outputs before surfacing formatter and actuator failures', async () => {
+    const formatterError = new Error('unable to format');
+    const actuatorError = new Error('unable to deliver');
+    let releasePendingOutput!: () => void;
+    const pendingOutput = new Promise<void>(resolve => {
+      releasePendingOutput = resolve;
+    });
+    formatMock.mockImplementationOnce(() => {
+      throw formatterError;
+    });
+    actMock.mockRejectedValueOnce(actuatorError).mockReturnValueOnce(pendingOutput);
+    const outputs = new MultiTestsOutput([
+      { name: 'formatter failure', type: 'output', format: 'json' },
+      { name: 'actuator failure', type: 'output', format: 'json' },
+      { name: 'pending output', type: 'output', format: 'json' }
+    ]);
+    const report = { name: 'report' } as TaskModel;
+    const complete = jest.fn();
+    const fail = jest.fn();
+    try {
+      const publication = outputs.publishReport(report).then(complete, fail);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(actMock).toHaveBeenCalledTimes(2);
+      expect(complete).not.toHaveBeenCalled();
+      expect(fail).not.toHaveBeenCalled();
+
+      releasePendingOutput();
+      await publication;
+      expect(complete).not.toHaveBeenCalled();
+      expect(fail).toHaveBeenCalledWith(expect.objectContaining({ causes: [formatterError, actuatorError] }));
+    } finally {
+      releasePendingOutput();
+    }
   });
 });

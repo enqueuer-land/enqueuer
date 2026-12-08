@@ -66,7 +66,21 @@ export class MultiSensorsReporter {
 
   public async unmount(): Promise<void[]> {
     Logger.debug(`Sensors are closing`);
-    return await Promise.all(this.sensors.map(sensor => sensor.unmount()));
+    const results = await Promise.all(
+      this.sensors.map(async sensor => {
+        try {
+          await sensor.unmount();
+          return [];
+        } catch (error) {
+          return [error];
+        }
+      })
+    );
+    const errors = results.reduce((all, failed) => all.concat(failed), []);
+    if (errors.length > 0) {
+      throw Object.assign(new Error(errors.map(String).join('; ')), { causes: errors });
+    }
+    return results.map(() => undefined);
   }
 
   public getReport(): output.SensorModel[] {

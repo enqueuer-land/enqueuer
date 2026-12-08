@@ -3,6 +3,7 @@ import { Configuration } from './configurations/configuration';
 import { TaskFilePatternParser } from './task-runners/task-file-pattern-parser';
 import { TaskRunner } from './task-runners/task-runner';
 import { SummaryTestOutput } from './outputs/summary-test-output';
+import { MultiTestsOutput } from './outputs/multi-tests-output';
 import { NotificationEmitter } from './notifications/notification-emitter';
 import { Logger } from './loggers/logger';
 import { LogLevel } from './loggers/log-level';
@@ -115,5 +116,60 @@ describe('EnqueuerRunner', () => {
     });
 
     expect(async () => await new EnqueuerRunner().execute()).not.toThrowError();
+  });
+
+  it.each([false, true])('awaits reports in order when the first output fails: %s', async firstFails => {
+    const reports = [
+      { name: 'first', valid: true, hooks: {} },
+      { name: 'second', valid: true, hooks: {} }
+    ];
+    taskRunnerMethods.run.mockResolvedValueOnce(reports);
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstOutput = new Promise<void>(resolve => {
+      releaseFirst = resolve;
+    });
+    const secondOutput = new Promise<void>(resolve => {
+      releaseSecond = resolve;
+    });
+    const outputError = new Error('first report output failed');
+    const publish = jest
+      .spyOn(MultiTestsOutput.prototype, 'publishReport')
+      .mockImplementationOnce(async () => {
+        await firstOutput;
+        if (firstFails) {
+          throw outputError;
+        }
+      })
+      .mockReturnValueOnce(secondOutput);
+    const complete = jest.fn();
+    const fail = jest.fn();
+    try {
+      const execution = new EnqueuerRunner().execute().then(complete, fail);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenNthCalledWith(1, reports[0]);
+      expect(complete).not.toHaveBeenCalled();
+      expect(fail).not.toHaveBeenCalled();
+
+      releaseFirst();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(publish).toHaveBeenCalledTimes(2);
+      expect(publish).toHaveBeenNthCalledWith(2, reports[1]);
+      expect(complete).not.toHaveBeenCalled();
+      expect(fail).not.toHaveBeenCalled();
+
+      releaseSecond();
+      await execution;
+      if (firstFails) {
+        expect(fail).toHaveBeenCalledWith(expect.objectContaining({ causes: [outputError] }));
+      } else {
+        expect(complete).toHaveBeenCalledWith(reports);
+      }
+    } finally {
+      releaseFirst();
+      releaseSecond();
+      publish.mockRestore();
+    }
   });
 });

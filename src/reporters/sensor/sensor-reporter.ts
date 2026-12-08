@@ -27,6 +27,10 @@ export class SensorReporter {
   private mountError?: string;
   private hasTimedOut: boolean = false;
   private mounted: boolean = false;
+  private adapterMounted = false;
+  private closed = false;
+  private cleanup?: Promise<void>;
+  private timer?: Timeout;
   private totalTime?: DateController;
 
   constructor(sensorAttributes: input.SensorModel) {
@@ -47,9 +51,11 @@ export class SensorReporter {
 
     Logger.debug(`Instantiating sensor ${sensorAttributes.type}`);
     this.sensor = DynamicModulesManager.getInstance().getProtocolManager().createSensor(sensorAttributes);
-    this.sensor.registerHookEventExecutor((eventName: string, args: any) =>
-      this.executeHookEvent(eventName, { ...args, elapsedTime: new Date().getTime() - this.startTime.getTime() })
-    );
+    this.sensor.registerHookEventExecutor((eventName: string, args: any) => {
+      if (!this.closed) {
+        this.executeHookEvent(eventName, { ...args, elapsedTime: new Date().getTime() - this.startTime.getTime() });
+      }
+    });
     if (sensorAttributes.timeout === undefined) {
       this.sensor.timeout = SensorReporter.DEFAULT_TIMEOUT;
     } else if (sensorAttributes.timeout <= 0) {
@@ -65,7 +71,7 @@ export class SensorReporter {
   public startTimeout(onTimeOutCallback: Function) {
     if (this.sensor.timeout) {
       Logger.debug(`Starting sensor '${this.sensor.name}' timeout`);
-      new Timeout(() => {
+      this.timer = new Timeout(() => {
         if (!this.sensor.messageReceived) {
           this.totalTime = new DateController();
           const message = `Sensor '${this.sensor.name}' stopped waiting because it has timed out (${this.sensor.timeout}ms)`;
@@ -73,7 +79,8 @@ export class SensorReporter {
           this.hasTimedOut = true;
           onTimeOutCallback();
         }
-      }).start(this.sensor.timeout);
+      });
+      this.timer.start(this.sensor.timeout);
     }
   }
 
@@ -85,8 +92,18 @@ export class SensorReporter {
         Logger.trace(`Starting '${this.sensor.name}' time out`);
         Logger.trace(`Sensor '${this.sensor.name}' is getting ready`);
         await this.sensor.mount();
+        if (this.closed) {
+          // The task stopped while the adapter was mounting.
+          await this.sensor.unmount();
+          return;
+        }
+        this.adapterMounted = true;
         await this.handleSensor();
       } catch (err) {
+        if (this.closed) {
+          Logger.warning(`Sensor '${this.sensor.name}' errored after cleanup started: ${err}`);
+          return;
+        }
         const message = `Sensor '${this.sensor.name}' is unable to mount: ${err}`;
         Logger.error(message);
         this.mountError = `${err}`;
@@ -96,16 +113,23 @@ export class SensorReporter {
   }
 
   public async receiveMessage(): Promise<any> {
-    if (!this.sensor.ignore) {
+    if (!this.sensor.ignore && !this.closed) {
       try {
-        const messageReceived = this.processMessage(await this.sensor.receiveMessage());
-        this.sensor.messageReceived = messageReceived;
+        const message = await this.sensor.receiveMessage();
+        if (this.closed) {
+          return;
+        }
+        this.timer?.clear();
+        this.sensor.messageReceived = this.processMessage(message);
         Logger.debug(`${this.sensor.name} received its message`);
         this.handleMessageArrival();
         await this.sendSyncResponse();
         Logger.trace(`Sensor '${this.sensor.name}' has finished its job`);
       } catch (err) {
-        this.sensor.unmount().catch(console.log.bind(console));
+        if (this.closed) {
+          return;
+        }
+        void this.unmount().catch(error => Logger.warning(`Sensor cleanup failed: ${error}`));
         Logger.error(`Sensor '${this.sensor.name}' is unable to receive message: ${err}`);
         throw err;
       }
@@ -140,6 +164,9 @@ export class SensorReporter {
       Logger.debug(`Sensor ${this.sensor.type} sending synchronous response`);
       await this.sensor.respond();
     } catch (err) {
+      if (this.closed) {
+        return;
+      }
       Logger.warning(`Error ${this.sensor.type} synchronous response sending: ${err}`);
       this.report.hooks![DefaultHookEvents.ON_FINISH].tests = this.report.hooks![
         DefaultHookEvents.ON_FINISH
@@ -184,11 +211,17 @@ export class SensorReporter {
   }
 
   public async unmount(): Promise<void> {
+    if (this.closed) {
+      return this.cleanup;
+    }
+    this.closed = true;
+    this.timer?.clear();
     process.removeListener('SIGINT', this.killListener).removeListener('SIGTERM', this.killListener);
 
     Logger.debug(`Closing sensor ${this.sensor.type}`);
-    if (this.mounted) {
-      return this.sensor.unmount();
+    if (this.adapterMounted) {
+      this.cleanup = Promise.resolve().then(() => this.sensor.unmount());
+      await this.cleanup;
     }
   }
 

@@ -14,10 +14,13 @@ import { NotificationEmitter } from '../notifications/notification-emitter';
 import { testModelIsNotFailing } from '../models/outputs/test-model';
 import { Notifications } from '../notifications/notifications';
 
+type StopReason = 'timeout' | 'interrupted';
+type ChildRun = { runner: TaskRunner; reports: Promise<output.TaskModel[]> };
+
 export class TaskRunner {
   private task: input.TaskModel;
-  private childrenTaskRunner: TaskRunner[] = [];
-  private taskReporter?: TaskReporter;
+  private interrupted = false;
+  private interruptIteration?: () => void;
 
   public constructor(task: input.TaskModel) {
     this.task = new TaskAdopter(task).getTask();
@@ -54,7 +57,7 @@ export class TaskRunner {
 
   private async iterateTask(iterations: number): Promise<output.TaskModel[]> {
     const reports = [];
-    for (let iterationCounter = 0; iterationCounter < iterations; ++iterationCounter) {
+    for (let iterationCounter = 0; iterationCounter < iterations && !this.interrupted; ++iterationCounter) {
       try {
         this.replaceVariables();
         this.task.iteration = iterationCounter;
@@ -78,10 +81,9 @@ export class TaskRunner {
     }
   }
 
-  private async interrupt(): Promise<output.TaskModel> {
-    const report: output.TaskModel = await this.taskReporter!.interrupt();
-    this.emitOnFinishNotification(report);
-    return report;
+  private interrupt(): void {
+    this.interrupted = true;
+    this.interruptIteration?.();
   }
 
   private emitOnFinishNotification(report: output.TaskModel) {
@@ -105,8 +107,35 @@ export class TaskRunner {
   }
 
   private async startTaskReporter(): Promise<output.TaskModel> {
-    this.taskReporter = new TaskReporter(this.task);
-    const report = await Promise.race([this.timeoutPath(), this.happyPath()]);
+    const reporter = new TaskReporter(this.task);
+    const cancellation = new AbortController();
+    const signal = cancellation.signal;
+    const children: ChildRun[] = [];
+    let resolveStopped!: (report: Promise<output.TaskModel>) => void;
+    const stopped = new Promise<output.TaskModel>(resolve => {
+      resolveStopped = resolve;
+    });
+    const stop = (reason: StopReason) => {
+      if (signal.aborted) {
+        return;
+      }
+      cancellation.abort();
+      children.forEach(child => child.runner.interrupt());
+      resolveStopped(this.finishStoppedIteration(reporter, reason, children));
+    };
+    this.interruptIteration = () => stop('interrupted');
+    const deadline = reporter.timeout === undefined ? undefined : setTimeout(() => stop('timeout'), reporter.timeout);
+    let report: output.TaskModel;
+    try {
+      report = await Promise.race([this.happyPath(reporter, signal, children, stopped), stopped]);
+    } catch (error) {
+      stop('interrupted');
+      await stopped;
+      throw error;
+    } finally {
+      clearTimeout(deadline);
+      this.interruptIteration = undefined;
+    }
 
     const iterationCounter: string = +report.totalIterations! > 1 ? ` [${report.iteration}]` : '';
     Logger.info(
@@ -117,18 +146,39 @@ export class TaskRunner {
     return report;
   }
 
-  private async timeoutPath(): Promise<output.TaskModel> {
-    const report = await this.taskReporter!.startTimeout();
-    report.tasks = await Promise.all(this.childrenTaskRunner.map(childRunner => childRunner.interrupt()));
-    Logger.debug(`Task '${this.task.name}' timed out (${this.task.timeout}ms)`);
+  private async finishStoppedIteration(
+    reporter: TaskReporter,
+    reason: StopReason,
+    children: ChildRun[]
+  ): Promise<output.TaskModel> {
+    const [report, childResults] = await Promise.all([
+      reporter.finish(reason),
+      Promise.all(children.map(child => child.reports.catch(() => [])))
+    ]);
+    report.tasks = [];
+    childResults.forEach(childReports => report.tasks!.push(...childReports));
     return report;
   }
 
-  private async happyPath(): Promise<output.TaskModel> {
-    await this.taskReporter!.delay();
+  private async happyPath(
+    reporter: TaskReporter,
+    signal: AbortSignal,
+    children: ChildRun[],
+    stopped: Promise<output.TaskModel>
+  ): Promise<output.TaskModel> {
+    await reporter.delay(signal);
+    if (signal.aborted) {
+      return stopped;
+    }
     Logger.debug(`Handling tasks children of '${this.task.name}'`);
-    let childrenReport: output.TaskModel[] = await this.executeChildren();
-    const report = await this.taskReporter!.execute();
+    const childrenReport = await this.executeChildren(signal, children);
+    if (signal.aborted) {
+      return stopped;
+    }
+    const report = await reporter.execute(signal);
+    if (signal.aborted) {
+      return stopped;
+    }
     report.tasks = childrenReport;
     report.valid =
       report.valid &&
@@ -138,30 +188,30 @@ export class TaskRunner {
     return report;
   }
 
-  private async executeChildren(): Promise<output.TaskModel[]> {
+  private async executeChildren(signal: AbortSignal, children: ChildRun[]): Promise<output.TaskModel[]> {
     if (this.task.parallel) {
-      const models = await Promise.all(
-        this.task.tasks.map(async (child: input.TaskModel, index: number) => {
-          return await this.executeChild(child, index);
-        })
-      );
+      const models = await Promise.all(this.task.tasks.map((child, index) => this.executeChild(child, index, children)));
       return models.reduce((acc, child) => acc.concat(child), []);
     } else {
       let childrenReport: output.TaskModel[] = [];
       let index = 0;
       for (const child of this.task.tasks) {
-        childrenReport = childrenReport.concat(await this.executeChild(child, index));
+        if (signal.aborted) {
+          break;
+        }
+        childrenReport = childrenReport.concat(await this.executeChild(child, index, children));
         ++index;
       }
       return childrenReport;
     }
   }
 
-  private async executeChild(child: input.TaskModel, index: number): Promise<output.TaskModel[]> {
+  private async executeChild(child: input.TaskModel, index: number, children: ChildRun[]): Promise<output.TaskModel[]> {
     child.parent = this.task;
     const childRunner = new TaskRunner(child);
-    this.childrenTaskRunner.push(childRunner);
-    const taskModels = await childRunner.run();
+    const reports = childRunner.run();
+    children.push({ runner: childRunner, reports });
+    const taskModels = await reports;
     this.task.tasks[index] = childRunner.task;
     return taskModels;
   }

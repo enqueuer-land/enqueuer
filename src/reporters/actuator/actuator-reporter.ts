@@ -20,6 +20,7 @@ export class ActuatorReporter {
   private readonly startTime: Date;
   private readonly executedHooks: { [propName: string]: string[] };
   private acted: boolean = false;
+  private signal?: AbortSignal;
 
   constructor(actuator: input.ActuatorModel) {
     this.report = {
@@ -38,18 +39,27 @@ export class ActuatorReporter {
     this.executeOnInitFunction(actuator);
     Logger.debug(`Trying to instantiate actuator from '${actuator.type}'`);
     this.actuator = DynamicModulesManager.getInstance().getProtocolManager().createActuator(actuator);
-    this.actuator.registerHookEventExecutor((eventName: string, args: any) =>
-      this.executeHookEvent(eventName, { ...args, elapsedTime: new Date().getTime() - this.startTime.getTime() })
-    );
+    this.actuator.registerHookEventExecutor((eventName: string, args: any) => {
+      if (!this.signal?.aborted) {
+        this.executeHookEvent(eventName, { ...args, elapsedTime: new Date().getTime() - this.startTime.getTime() });
+      }
+    });
   }
 
-  public async act(): Promise<void> {
+  public async act(signal?: AbortSignal): Promise<void> {
+    this.signal = signal;
+    if (signal?.aborted) {
+      return;
+    }
     try {
       if (this.actuator.ignore) {
         Logger.trace(`Ignoring actuator ${this.report.name}`);
       } else {
         Logger.trace(`Publishing ${this.report.name}`);
         const response = await this.actuator.act();
+        if (signal?.aborted) {
+          return;
+        }
         Logger.debug(`${this.report.name} acted`);
         this.report.messageSentInstant = new DateController().toString();
         this.acted = true;
@@ -61,6 +71,9 @@ export class ActuatorReporter {
         });
       }
     } catch (err) {
+      if (signal?.aborted) {
+        return;
+      }
       Logger.error(`'${this.report.name}' fail acting: ${err}`);
       this.report.hooks![DefaultHookEvents.ON_FINISH].tests.push({
         name: 'Acted',
