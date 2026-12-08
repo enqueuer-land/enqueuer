@@ -1,0 +1,33 @@
+version: 2.1
+
+jobs:
+  verify:
+    parameters:
+      node-version:
+        type: string
+    docker:
+      - image: cimg/node:<< parameters.node-version >>
+    steps:
+      - checkout
+      - run:
+          name: Install dependencies
+          command: npm ci
+      - run:
+          name: Build
+          command: npm run build
+      - run:
+          name: Run test suite
+          command: npm test
+      - run:
+          name: Smoke test packed package
+          command: npm run smoke:package
+
+workflows:
+  verify:
+    jobs:
+      - verify:
+          name: verify-node-24
+          node-version: "24"
+      - verify:
+          name: verify-node-26
+          node-version: "26"

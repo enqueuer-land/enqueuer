@@ -21,6 +21,7 @@
           - expect: stream.address
             toBeAnyOf:
               - "'127.0.0.1'"
+              - ::ffff:127.0.0.1
               - ::1
 - timeout: 3000
   actuators:
